@@ -1,0 +1,70 @@
+name: Sign Compact DPS update
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Prepared public pre-release version, e.g. 0.2.88'
+        required: true
+        type: string
+      portable_sha256:
+        description: 'Locally verified SHA-256 of the full Win64 ZIP'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: compact-release-signing
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Anvex2503/Dps_metr'
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - name: Check that the release and archive match the supplied digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED: ${{ inputs.portable_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
+          [[ "$EXPECTED" =~ ^[a-fA-F0-9]{64}$ ]]
+          repo="$GITHUB_REPOSITORY"
+          tag="v$VERSION"
+          archive="AION2-Compact-DPS-$VERSION-Win64.zip"
+          [[ "$(gh api "/repos/$repo/releases/tags/$tag" --jq '.prerelease and (.draft | not)')" == true ]]
+          mkdir -m 700 "$RUNNER_TEMP/compact-sign"
+          cd "$RUNNER_TEMP/compact-sign"
+          gh release download "$tag" --repo "$repo" --pattern "$archive"
+          printf '%s  %s\n' "${EXPECTED,,}" "$archive" | sha256sum --check
+          for script in read-portable.py sign-compact-update.py sign-compact-catalog.py compact-release-public.pem; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "/repos/$repo/contents/.github/release/$script?ref=$GITHUB_SHA" > "$script"
+          done
+          python3 read-portable.py "$archive" patch-input "$VERSION"
+      - name: Sign update and catalog with the protected key
+        env:
+          COMPACT_RELEASE_KEY: ${{ secrets.COMPACT_RELEASE_KEY }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/compact-sign"
+          test -n "$COMPACT_RELEASE_KEY"
+          key="$(mktemp ./key.XXXXXXXX)"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$COMPACT_RELEASE_KEY" > "$key"
+          unset COMPACT_RELEASE_KEY
+          python3 sign-compact-update.py patch-input CompactDPS-Update.zip "$key" --public-key compact-release-public.pem --min-base 0.2.87 --version "$VERSION"
+          python3 sign-compact-catalog.py CompactDPS-Update.zip CompactDPS-Version.json "$key" --public-key compact-release-public.pem --github-repo "$GITHUB_REPOSITORY" --version "$VERSION"
+      - name: Attach signed assets to the pre-release, without promoting it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/compact-sign"
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" CompactDPS-Update.zip CompactDPS-Version.json
